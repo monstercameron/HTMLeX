@@ -9,6 +9,7 @@
  */
 
 import { Logger } from './logger.js';
+import { getHTMLeXAttribute, hasHTMLeXAttribute } from './attributes.js';
 const TARGET_STRATEGIES = 'innerHTML|outerHTML|append|prepend|before|after|remove';
 export const HTMLEX_ATTRIBUTE_NAMES = [
   'get', 'post', 'put', 'delete', 'patch',
@@ -17,7 +18,11 @@ export const HTMLEX_ATTRIBUTE_NAMES = [
   'retrydelay', 'retry-delay', 'retrybackoff', 'retry-backoff', 'retrymaxdelay', 'retry-max-delay',
   'cache', 'timer', 'sequential', 'repeat', 'source', 'target',
   'loading', 'onerror', 'extras', 'push', 'pull', 'path',
-  'history', 'onbefore', 'onbeforeswap', 'onafterswap', 'onafter'
+  'history', 'validation', 'request-marker', 'onbefore', 'onbeforeswap', 'onafterswap', 'onafter',
+  'data-htmlex-target', 'data-htmlex-error-target', 'data-htmlex-onerror',
+  'data-htmlex-onbefore', 'data-htmlex-before', 'data-htmlex-onbeforeswap',
+  'data-htmlex-before-swap', 'data-htmlex-onafterswap', 'data-htmlex-after-swap',
+  'data-htmlex-onafter', 'data-htmlex-after'
 ];
 const HTMLEX_MARKUP_PATTERN = new RegExp(
   `\\s(?:${HTMLEX_ATTRIBUTE_NAMES.map(escapeRegExp).join('|')})(?=[\\s=>/])`,
@@ -99,6 +104,9 @@ function getChildNodes(node) {
 }
 
 function hasElementAttribute(element, attributeName) {
+  if (['target', 'onerror', 'onbefore', 'onbeforeswap', 'onafterswap', 'onafter'].includes(attributeName)) {
+    return hasHTMLeXAttribute(element, attributeName);
+  }
   try {
     return Boolean(element?.hasAttribute?.(attributeName));
   } catch (error) {
@@ -108,6 +116,9 @@ function hasElementAttribute(element, attributeName) {
 }
 
 function getElementAttribute(element, attributeName) {
+  if (['target', 'onerror', 'onbefore', 'onbeforeswap', 'onafterswap', 'onafter'].includes(attributeName)) {
+    return getHTMLeXAttribute(element, attributeName);
+  }
   try {
     return element?.getAttribute?.(attributeName) ?? null;
   } catch (error) {
@@ -460,7 +471,21 @@ function getDefaultQueryRoot() {
   return getRuntimeDocument();
 }
 
+// A plain input or output has no registration record. Walk its ancestors
+// to keep those descendants inside the same ownership boundary as actions.
+export const activeScopedRoots = new Set();
+
+function belongsToScope(element, root) {
+  if (element?._htmlexScopeRoot && element._htmlexScopeRoot !== root) return false;
+  if (typeof root?.contains === 'function' && !root.contains(element)) return false;
+  for (let node = element; node && node !== root; node = node.parentNode) {
+    if (activeScopedRoots.has(node)) return false;
+  }
+  return true;
+}
+
 export function querySelectorSafe(selector, root = getDefaultQueryRoot()) {
+  if (activeScopedRoots.has(root)) return querySelectorAllResult(selector, root).matches[0] || null;
   try {
     return root?.querySelector?.(selector) || null;
   } catch (error) {
@@ -471,8 +496,9 @@ export function querySelectorSafe(selector, root = getDefaultQueryRoot()) {
 
 export function querySelectorAllResult(selector, root = getDefaultQueryRoot()) {
   try {
+    const matches = [...(root?.querySelectorAll?.(selector) || [])];
     return {
-      matches: [...(root?.querySelectorAll?.(selector) || [])],
+      matches: activeScopedRoots.has(root) ? matches.filter(element => belongsToScope(element, root)) : matches,
       valid: true,
     };
   } catch (error) {
@@ -699,6 +725,7 @@ function insertAdjacentHTMLSafely(targetElement, position, contentString) {
  * @param {Element|null} [resolvedElement=null] - Explicit element used for `this(...)` or forced resolved updates.
  * @param {object} [options={}]
  * @param {boolean} [options.forceResolvedElement=false] - Use the resolved element without querying the selector again.
+ * @param {ParentNode|null} [options.root=null] - Limit selector lookup to an explicit DOM root.
  */
 export function updateTarget(target, content, resolvedElement = null, options = {}) {
   const contentString = safeString(content);
@@ -715,9 +742,16 @@ export function updateTarget(target, content, resolvedElement = null, options = 
     getTargetField(options, 'forceResolvedElement', false) ||
     normalizedSelector === 'this'
   );
-  const elements = useResolvedElement
+  let elements = useResolvedElement
     ? [resolvedElement]
-    : querySelectorAllSafe(selector);
+    : querySelectorAllSafe(selector, getTargetField(options, 'root', undefined));
+  const root = getTargetField(options, 'root', null);
+  if (root) {
+    elements = elements.filter(element => belongsToScope(element, root));
+  }
+  if (!elements.length && resolvedElement && root && belongsToScope(resolvedElement, root)) {
+    elements = [resolvedElement];
+  }
   for (const targetElement of elements) {
     let registrationRoot = targetElement;
     Logger.system.debug(

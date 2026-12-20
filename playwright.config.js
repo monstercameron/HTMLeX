@@ -10,7 +10,10 @@ export default defineConfig({
   use: {
     baseURL: 'https://localhost:5600',
     ignoreHTTPSErrors: true,
-    trace: 'on-first-retry'
+    trace: 'on-first-retry',
+    launchOptions: process.env.HTMLEX_CHROMIUM_PATH
+      ? { executablePath: process.env.HTMLEX_CHROMIUM_PATH }
+      : {}
   },
   webServer: {
     command: 'node src/server.js',
@@ -18,6 +21,7 @@ export default defineConfig({
     ignoreHTTPSErrors: true,
     env: {
       PORT: '5600',
+      HTMLEX_COMPRESSION: '1',
       HTMLEX_TEST_FAST: '1',
       HTMLEX_TODO_DATA_FILE: 'tmp/playwright-todos.json'
     },

@@ -1,4 +1,4 @@
-import { getArray, getField, runNpmJson } from './check-utils.mjs';
+import { getArray, getField, readJsonFile, runNpmJson } from './check-utils.mjs';
 
 const MAX_PACKED_SIZE_BYTES = 200 * 1024;
 const MAX_UNPACKED_SIZE_BYTES = 1024 * 1024;
@@ -44,6 +44,7 @@ async function readPackedMetadata() {
   );
 }
 
+const packageJson = await readJsonFile(new URL('../package.json', import.meta.url), 'package.json');
 const failures = [];
 const packResults = await readPackedMetadata();
 const packResult = getArray(packResults)[0] ?? null;
@@ -51,7 +52,7 @@ const bundled = getField(packResult, 'bundled');
 
 requireField(failures, getArray(packResults).length === 1, 'npm pack must return one package result.');
 requireField(failures, getField(packResult, 'name') === 'htmlex', 'Packed package name must be htmlex.');
-requireField(failures, getField(packResult, 'version') === '1.2.3', 'Packed package version must match package.json.');
+requireField(failures, getField(packResult, 'version') === getField(packageJson, 'version'), 'Packed package version must match package.json.');
 requireField(failures, getField(packResult, 'size') <= MAX_PACKED_SIZE_BYTES, `Packed package must stay under ${MAX_PACKED_SIZE_BYTES} bytes.`);
 requireField(
   failures,

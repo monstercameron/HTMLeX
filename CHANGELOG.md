@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0 · 2026-12-20
+
+- Preserve streamed swap order and trailing HTML. Report truncated fragments and suppress stale responses and unsafe partial retries.
+- Capture form data and the submitter at submission. Preserve URL fragments and avoid double navigation.
+- Add opt-in HTTP 422 validation and same-origin request markers, scoped initialization and disposal, and data attribute aliases for strict renderers.
+- Offer negotiated gzip and Brotli for eligible responses while preserving progressive fragment delivery.
+- Refresh the npm lockfile and check packed version metadata against the package manifest.
+
 ## 2026-04-30
 
 Repository hardening and quality follow-up:

@@ -10,6 +10,7 @@
  */
 
 import { Logger } from './logger.js';
+import { getHTMLeXAttribute, hasHTMLeXAttribute } from './attributes.js';
 import { parseTargets, querySelectorAllResult } from './dom.js';
 import { patchedUpdateTarget } from './registration.js';
 
@@ -71,7 +72,19 @@ function pushQueuedUpdate(owner, fieldName, updateFn) {
   }
 }
 
+function flushQueuedUpdates(owner, fieldName) {
+  const queue = getObjectField(owner, fieldName, null);
+  if (!Array.isArray(queue)) return;
+  while (queue.length > 0) {
+    const update = queue.shift();
+    try { update?.(); } catch (error) { Logger.system.warn(`[FRAG] Failed to flush ${fieldName}.`, error); }
+  }
+}
+
 function getElementAttribute(element, attributeName) {
+  if (attributeName === 'target' || attributeName === 'onerror') {
+    return getHTMLeXAttribute(element, attributeName);
+  }
   try {
     return element?.getAttribute?.(attributeName) ?? null;
   } catch (error) {
@@ -81,6 +94,9 @@ function getElementAttribute(element, attributeName) {
 }
 
 function hasElementAttribute(element, attributeName) {
+  if (attributeName === 'target' || attributeName === 'onerror') {
+    return hasHTMLeXAttribute(element, attributeName);
+  }
   try {
     return Boolean(element?.hasAttribute?.(attributeName));
   } catch (error) {
@@ -164,14 +180,20 @@ function getResolvedTargetElements(target, triggeringElement) {
     return triggeringElement ? [triggeringElement] : [];
   }
 
-  const targetResult = querySelectorAllResult(selector);
+  const targetResult = querySelectorAllResult(selector, getObjectField(triggeringElement, '_htmlexScopeRoot'));
   if (!targetResult.valid) {
     Logger.system.warn(`[FRAG] Invalid fragment target selector "${selector}". Skipping update.`);
     return [];
   }
 
   if (targetResult.matches.length > 0) {
-    return targetResult.matches;
+    const scopeRoot = getObjectField(triggeringElement, '_htmlexScopeRoot', null);
+    return scopeRoot
+      ? targetResult.matches.filter(element => (
+        !getObjectField(element, '_htmlexScopeRoot', null) ||
+        getObjectField(element, '_htmlexScopeRoot', null) === scopeRoot
+      ))
+      : targetResult.matches;
   }
 
   Logger.system.debug(`[FRAG] No elements found for selector "${selector}". Falling back to triggering element.`);
@@ -194,13 +216,14 @@ function getResolvedTargetElements(target, triggeringElement) {
  * @param {object|null} [swapLifecycle=null] - Lifecycle tracker notified after each DOM update.
  * @returns {string} The buffer with complete fragments removed.
  */
-export function processFragmentBuffer(buffer, triggeringElement = null, sequentialEntry = null, swapLifecycle = null) {
+export function processFragmentBuffer(buffer, triggeringElement = null, sequentialEntry = null, swapLifecycle = null, shouldApplyUpdate = null) {
   const bufferString = safeString(buffer);
   Logger.system.debug("[FRAG] Processing fragment buffer. Buffer length:", bufferString.length);
   const fragmentRegex = /<fragment\b[^>]*>[\s\S]*?<\/fragment>/gi;
   let match;
 
   while ((match = fragmentRegex.exec(bufferString)) !== null) {
+    if (typeof shouldApplyUpdate === 'function' && !shouldApplyUpdate()) break;
     if (triggeringElement) {
       setObjectField(triggeringElement, '_htmlexFragmentsProcessed', true);
     }
@@ -268,12 +291,20 @@ export function processFragmentBuffer(buffer, triggeringElement = null, sequenti
         for (const targetElement of targetElements) {
           const afterUpdate = createAfterUpdateCallback(swapLifecycle);
           if (triggeringElement && getObjectField(triggeringElement, '_htmlexStreaming', false)) {
-            Logger.system.debug("[FRAG] Streaming active: updating fragment immediately.");
+            if (getObjectField(triggeringElement, '_htmlexSequentialMode', false)) {
+              if (sequentialEntry) flushQueuedUpdates(sequentialEntry, 'updates');
+              else flushQueuedUpdates(triggeringElement, '_htmlexSequentialUpdates');
+            }
+            Logger.system.debug("[FRAG] Streaming active: applying fragment after earlier queued updates.");
             applyFragmentUpdate(target, content, targetElement, { forceResolvedElement: true }, afterUpdate);
           } else if (triggeringElement && getObjectField(triggeringElement, '_htmlexSequentialMode', false)) {
             Logger.system.debug("[FRAG] Queuing fragment update because triggering element is sequential.");
             if (sequentialEntry) {
               pushQueuedUpdate(sequentialEntry, 'updates', () => {
+                if (typeof shouldApplyUpdate === 'function' && !shouldApplyUpdate()) {
+                  completeAfterUpdate(afterUpdate);
+                  return;
+                }
                 applyFragmentUpdate(target, content, targetElement, { forceResolvedElement: true, queueSequential: false }, afterUpdate);
               });
             } else {
@@ -281,6 +312,10 @@ export function processFragmentBuffer(buffer, triggeringElement = null, sequenti
                 setObjectField(triggeringElement, '_htmlexSequentialUpdatesCursor', 0);
               }
               pushQueuedUpdate(triggeringElement, '_htmlexSequentialUpdates', () => {
+                if (typeof shouldApplyUpdate === 'function' && !shouldApplyUpdate()) {
+                  completeAfterUpdate(afterUpdate);
+                  return;
+                }
                 applyFragmentUpdate(target, content, targetElement, { forceResolvedElement: true, queueSequential: false }, afterUpdate);
               });
             }
