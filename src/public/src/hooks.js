@@ -4,6 +4,7 @@
  */
 
 import { Logger } from './logger.js';
+import { getHTMLeXAttribute, hasHTMLeXAttribute } from './attributes.js';
 
 export const LIFECYCLE_HOOK_EVENT = 'htmlex:hook';
 
@@ -84,6 +85,9 @@ function getRuntimeWindow() {
 }
 
 function hasElementAttribute(element, attributeName) {
+  if (['onbefore', 'onbeforeswap', 'onafterswap', 'onafter', 'onerror'].includes(safeString(attributeName).toLowerCase())) {
+    return hasHTMLeXAttribute(element, attributeName);
+  }
   try {
     return Boolean(element?.hasAttribute?.(attributeName));
   } catch (error) {
@@ -93,6 +97,9 @@ function hasElementAttribute(element, attributeName) {
 }
 
 function getElementAttribute(element, attributeName) {
+  if (['onbefore', 'onbeforeswap', 'onafterswap', 'onafter', 'onerror'].includes(safeString(attributeName).toLowerCase())) {
+    return getHTMLeXAttribute(element, attributeName);
+  }
   try {
     return element?.getAttribute?.(attributeName) ?? null;
   } catch (error) {

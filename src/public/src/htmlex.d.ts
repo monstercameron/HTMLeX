@@ -41,7 +41,17 @@ export interface DefineHTMLeXElementOptions {
 
 export const hooks: HTMLeXHooks;
 
+/**
+ * Initializes HTMLeX across the document, or owns an explicit island root.
+ * Scoped calls return an idempotent disposer. Nested scoped roots are boundaries:
+ * the outer owner skips them, and each observer only scans its own subtree.
+ * Nested roots are independent owners; outer roots skip their descendants. Scans and
+ * selector targets stay inside the root, while unmarked third-party elements are ignored.
+ * data-htmlex-target overrides target. data-htmlex-error-target takes precedence over
+ * data-htmlex-onerror, and each data-htmlex-on* hook alias overrides its compact name.
+ */
 export function initHTMLeX(): void;
+export function initHTMLeX(root: Element | Document | DocumentFragment): () => void;
 export function registerLifecycleHook(name: string, callback: HTMLeXLifecycleCallback, options?: HTMLeXHookRegistrationOptions): () => boolean;
 export function unregisterLifecycleHook(name: string, options?: HTMLeXHookUnregisterOptions): boolean;
 export function getLifecycleHookNames(scope?: string): string[];

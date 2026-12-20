@@ -1,6 +1,6 @@
 # HTMLeX
 
-Version 1.2.3 - Last updated: 2026-04-30
+Version 1.3.0 - Last updated: 2026-12-20
 
 HTMLeX is a server-driven UI playground and browser runtime for declarative, HATEOAS-style HTML interactions. The current project ships a runnable HTTPS demo app, an ESM browser runtime, server render helpers for fragments, Express app helpers, TypeScript declarations, and a strict quality gate for package and runtime safety.
 
@@ -97,6 +97,74 @@ import {
 ```
 
 The default browser entry installs the runtime error boundary and exposes lifecycle hooks on `window.HTMLeX.hooks` when a browser `window` exists.
+
+## Integration changes in 1.3
+
+### Scoped setup
+
+Call `initHTMLeX(root)` for an element, document or fragment whose lifecycle belongs to a host renderer. Keep the returned function and call it before removing or replacing the root. Repeated disposal is safe. Nested roots have independent owners. Target lookup stays within the owned subtree. Keep other renderers in sibling roots and dispose the old owner before remounting. Existing `initHTMLeX()` usage still initializes the document.
+
+```js
+const dispose = initHTMLeX(document.querySelector('#feed'));
+// Before the host replaces this region
+dispose();
+```
+
+Use `data-htmlex-target` to keep the browser's native `target` separate from the swap destination. `data-htmlex-error-target` and `data-htmlex-onbefore`, `data-htmlex-onbeforeswap`, `data-htmlex-onafterswap` and `data-htmlex-onafter` work with strict HTML builders. Data attributes take precedence over compact names. Hooks still refer to registered callbacks.
+
+### Forms and partial responses
+
+Forms capture the submitted fields and the clicked button's name and value when triggered. Queued actions retain that snapshot. GET parameters precede URL fragments. Ordinary enhanced clicks suppress native navigation once accepted. Modified clicks, downloads and other browsing contexts keep browser behavior.
+
+```html
+<form action="/posts" method="post" post="/posts"
+      request-marker validation="422" data-htmlex-target="#feed(append)">
+  <input name="body" required>
+  <button name="intent" value="publish">Publish</button>
+</form>
+```
+
+- `request-marker` opts in to `HTMLeX-Request: true` for same-origin actions. The runtime preserves other headers and replaces a conflicting marker. Omit the attribute or use `request-marker="false"` to disable automatic marking. The marker selects a representation and grants no authority. If one URL serves full pages and partials, merge `HTMLeX-Request` into `Vary` on both responses.
+- `validation="422"` opts in to rendering same-origin HTML validation errors. Send only the intended error fragments. Success effects stay suppressed. Authentication errors and unrelated failures keep their normal behavior.
+- Stream complete fragment blocks. Partial updates can already be visible when a later block is truncated. An error cannot undo an earlier swap. Avoid replaying mutations after a lost response and reconcile with the server before resubmitting.
+
+### Go server example
+
+This `net/http` helper selects a representation after authentication, origin, CSRF and resource checks. The caller passes the result of validating the posted form. Keep separate endpoints for older clients without markers, such as `/posts` for documents and `/fragments/posts` for HTMLeX. When htmx also uses this URL, handle its headers independently and prefer a document for history restoration.
+
+```go
+func writePostResult(w http.ResponseWriter, r *http.Request, valid bool) error {
+	h := w.Header()
+	h.Add("Vary", "HTMLeX-Request, HX-Request, HX-History-Restore-Request")
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "private, no-store")
+	h.Del("ETag")
+	status, text := http.StatusOK, "Saved"
+	if !valid {
+		status, text = http.StatusUnprocessableEntity, "Enter a post"
+	}
+	body := "<!doctype html><title>Post</title><p>" + text + "</p>"
+	if r.Header.Get("HX-History-Restore-Request") != "true" {
+		switch {
+		case r.Header.Get("HTMLeX-Request") == "true":
+			body = `<fragment target="#notice(innerHTML)">` + text + `</fragment>`
+		case r.Header.Get("HX-Request") == "true":
+			body = "<p>" + text + "</p>"
+		}
+	}
+	w.WriteHeader(status)
+	_, err := io.WriteString(w, body)
+	return err
+}
+```
+
+Include `<div id="notice" role="status"></div>` on the page. Use `html/template` for user-supplied values. The example uses fixed text and omits validators for private results. If a GET is cacheable, generate a distinct validator per representation.
+
+### HTTP compression
+
+Choose one encoder for the deployment. When an ingress encodes responses, leave app compression off. For the built-in Express app set `HTMLEX_COMPRESSION=1` or pass `createApp({ compression: { enabled: true, thresholdBytes: 1024 } })`. The default is off. The browser negotiates gzip or Brotli and decodes responses automatically. Keep live fragment streams and SSE unbuffered through the proxy. WebSocket and Socket.IO compression are configured separately.
+
+Compression applies to eligible GET responses with a known size up to 8 MiB. Static files can be collected within that limit. Dynamic handlers must send a complete response to opt in. Streaming writes retain native backpressure. Cookie, authorization, private, no-store, no-transform, range and already encoded responses bypass compression. Mark sensitive output private even when the request is anonymous. Encoded responses retain weak validators for equivalent content and omit strong byte validators. HEAD omits the encoded length when it would require reading the entire body.
 
 ## Runtime Model
 
@@ -202,7 +270,9 @@ HTML attribute names are case-insensitive. Examples use lowercase because browse
 | `subscribe` | Runs the element's action when any listed client signal is emitted. |
 | `timer` | Runs a delayed action. With an HTTP method it calls the endpoint, with `publish` it emits the signal, otherwise it clears or removes the target. |
 | `sequential` | Queues requests and DOM updates FIFO. A numeric value adds a delay between queue flushes. `false` disables it. |
-| `retry` | Number of retry attempts after failed requests. |
+| `request-marker` | Opt into the same-origin HTMLeX request header. |
+| `validation="422"` | Render same-origin HTML validation fragments without success effects. |
+| `retry` | Extra attempts before any fragment is applied. Network errors and 408, 425, 429, 500, 502, 503 and 504 may be retried. GET, HEAD and OPTIONS are eligible. Other verbs require an Idempotency-Key and a server that deduplicates it. |
 | `timeout` | Fetch timeout in milliseconds. `0` disables timeout. |
 | `retrydelay`, `retry-delay` | Base delay before retry attempts. |
 | `retrybackoff`, `retry-backoff` | Retry delay multiplier. Minimum valid value is `1`. |
@@ -306,14 +376,14 @@ Before tagging a release, update the version in `package.json`, `package-lock.js
 
 ```bash
 npm run quality
-npm run check:release-version -- v1.2.3
+npm run check:release-version -- v1.3.0
 ```
 
 Create and push the matching tag:
 
 ```bash
-git tag v1.2.3
-git push origin v1.2.3
+git tag v1.3.0
+git push origin v1.3.0
 ```
 
 The `Release` workflow then:

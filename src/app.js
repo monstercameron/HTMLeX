@@ -10,6 +10,7 @@ import { Server as SocketIOServer } from 'socket.io';
 import { renderDefaultIndexPage } from './components/Components.js';
 import { getHttpsOptions } from './certificates.js';
 import { logRequestError, logRequestWarning, serverLogger } from './serverLogger.js';
+import { compressionMiddleware, markStaticAsset } from './compression.js';
 
 // Domain features
 import * as todos from './features/todos.js';
@@ -618,9 +619,13 @@ function createUploadMiddleware() {
  *
  * @param {object} [options]
  * @param {Function} [options.getSocketServer]
+ * @param {{enabled?: boolean, thresholdBytes?: number}} [options.compression]
  * @returns {import('express').Express}
  */
-export function createApp({ getSocketServer = null } = {}) {
+export function createApp({
+  getSocketServer = null,
+  compression = process.env.HTMLEX_COMPRESSION === '1' ? { enabled: true } : {},
+} = {}) {
   const app = express();
   app.disable('x-powered-by');
   const upload = createUploadMiddleware();
@@ -630,7 +635,8 @@ export function createApp({ getSocketServer = null } = {}) {
 
   // Serve static files from the PUBLIC_DIR directory.
   app.use(requestContext);
-  app.use(express.static(path.join(SRC_DIR, PUBLIC_DIR)));
+  app.use(compressionMiddleware(compression));
+  app.use(express.static(path.join(SRC_DIR, PUBLIC_DIR), { setHeaders: markStaticAsset }));
 
   // Default root route to serve an index page.
   app.get('/', routeBoundary('root.index', async (req, res) => {

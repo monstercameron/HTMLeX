@@ -4,6 +4,7 @@
  */
 
 import { Logger } from './logger.js';
+import { getHTMLeXAttribute, hasHTMLeXAttribute } from './attributes.js';
 import { getCache, setCache } from './cache.js';
 import { scheduleUpdate, isSequential } from './utils.js';
 import { parseTargets, querySelectorAllResult, querySelectorSafe, updateTarget } from './dom.js';
@@ -15,6 +16,7 @@ import { runLifecycleHook } from './hooks.js';
 
 export const DEFAULT_RESPONSE_BUFFER_LIMIT_CHARS = 1024 * 1024;
 const RESERVED_FETCH_OPTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const REQUEST_MARKER_HEADER = 'HTMLeX-Request';
 
 class ResponseBufferLimitError extends Error {
   constructor(limitChars) {
@@ -74,6 +76,9 @@ function getObjectField(value, fieldName, fallback = undefined) {
 }
 
 function hasElementAttribute(element, attributeName) {
+  if (['target', 'onerror', 'onbefore', 'onbeforeswap', 'onafterswap', 'onafter'].includes(attributeName)) {
+    return hasHTMLeXAttribute(element, attributeName);
+  }
   try {
     return Boolean(element?.hasAttribute?.(attributeName));
   } catch (error) {
@@ -83,6 +88,9 @@ function hasElementAttribute(element, attributeName) {
 }
 
 function getElementAttribute(element, attributeName) {
+  if (['target', 'onerror', 'onbefore', 'onbeforeswap', 'onafterswap', 'onafter'].includes(attributeName)) {
+    return getHTMLeXAttribute(element, attributeName);
+  }
   try {
     return element?.getAttribute?.(attributeName) ?? null;
   } catch (error) {
@@ -195,12 +203,16 @@ function addAbortListener(signal, listener) {
 }
 
 function scheduleTargetUpdate(element, target, content, sequentialEntry = null, resolvedElement = null, afterUpdate = null, requestId = null) {
+  const scopeRoot = getObjectField(element, '_htmlexScopeRoot', null);
   const updateFn = () => {
-    if (!sequentialEntry && requestId !== null && element._htmlexRequestId !== requestId) {
+    if (
+      (requestId !== null && element._htmlexRequestId !== requestId) ||
+      (scopeRoot && getObjectField(element, '_htmlexScopeRoot', null) !== scopeRoot)
+    ) {
       if (afterUpdate) afterUpdate();
       return;
     }
-    updateTarget(target, content, resolvedElement);
+    updateTarget(target, content, resolvedElement, { root: scopeRoot });
     if (afterUpdate) afterUpdate();
   };
 
@@ -211,6 +223,95 @@ function scheduleTargetUpdate(element, target, content, sequentialEntry = null, 
   }
 
   scheduleUpdate(updateFn, isSequential(element));
+}
+
+function readResponseChunk(reader, timeoutMs, signal) {
+  if (timeoutMs <= 0 && !signal) return reader.read();
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timeoutId = null;
+    let removeAbortListener = () => {};
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      clearScheduledTimeout(timeoutId, 'response body timeout');
+      removeAbortListener();
+      callback(value);
+    };
+    if (isSignalAborted(signal)) {
+      finish(reject, createAbortError(getSignalReason(signal)));
+      return;
+    }
+    if (timeoutMs > 0) {
+      timeoutId = scheduleTimeout(() => {
+        const error = new Error(`Response body timed out after ${timeoutMs}ms.`);
+        error.name = 'TimeoutError';
+        finish(reject, error);
+      }, timeoutMs, 'response body timeout');
+    }
+    removeAbortListener = addAbortListener(signal, () => {
+      const error = createAbortError(getSignalReason(signal));
+      finish(reject, error);
+    });
+    let readPromise;
+    try {
+      readPromise = reader.read();
+    } catch (error) {
+      finish(reject, error);
+      return;
+    }
+    readPromise.then(value => finish(resolve, value), error => finish(reject, error));
+  });
+}
+
+async function validationFragments(element, response, endpoint, timeoutMs, signal) {
+  if (safeString(getElementAttribute(element, 'validation')).trim() !== '422') return false;
+  let contentType;
+  try { contentType = safeString(response?.headers?.get?.('content-type')).toLowerCase(); } catch { return false; }
+  const mediaType = contentType.split(';', 1)[0].trim();
+  if (mediaType !== 'text/html' && mediaType !== 'application/xhtml+xml') return false;
+  try {
+    const currentUrl = new URL(globalThis.window?.location?.href || globalThis.location?.href);
+    const responseUrl = new URL(response?.url || endpoint, currentUrl);
+    if (responseUrl.origin !== currentUrl.origin || new URL(endpoint, currentUrl).origin !== currentUrl.origin) return false;
+    const body = response.body;
+    if (!body?.getReader) return false;
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    const responseBufferLimit = getResponseBufferLimit(element);
+    let buffered = '';
+    while (true) {
+      const { done, value } = await readResponseChunk(reader, timeoutMs, signal).catch(error => {
+        reader.cancel(error).catch(cancelError => Logger.system.debug('Validation read cancellation failed.', cancelError));
+        throw error;
+      });
+      if (done) break;
+      buffered += decoder.decode(value, { stream: true });
+      if (buffered.length > responseBufferLimit) {
+        await reader.cancel();
+        return false;
+      }
+    }
+    buffered += decoder.decode();
+    if (buffered.length > responseBufferLimit) return false;
+    const fragmentRegex = /<fragment\b[^>]*>[\s\S]*?<\/fragment>/gi;
+    const hasFragment = fragmentRegex.test(buffered);
+    if (!hasFragment || buffered.replace(fragmentRegex, '').trim() !== '') return false;
+    return new Response(buffered);
+  } catch {
+    return false;
+  }
+}
+
+function hasIdempotencyKey(options) {
+  const headers = getObjectField(options, 'headers');
+  try {
+    if (typeof headers?.get === 'function') return Boolean(headers.get('idempotency-key'));
+    return Object.entries(headers || {}).some(([name, value]) => name.toLowerCase() === 'idempotency-key' && safeString(value).trim() !== '');
+  } catch {
+    return false;
+  }
 }
 
 function getTargetSelector(target) {
@@ -226,11 +327,7 @@ function resolveTargetElement(target, fallbackElement) {
     return fallbackElement;
   }
 
-  return querySelectorSafe(getTargetSelector(target)) || fallbackElement;
-}
-
-function resolveSelfTargetElement(target, fallbackElement) {
-  return isSelfTarget(target) ? fallbackElement : null;
+  return querySelectorSafe(getTargetSelector(target), getObjectField(fallbackElement, '_htmlexScopeRoot')) || fallbackElement;
 }
 
 function appendControlValue(formData, control) {
@@ -307,7 +404,7 @@ function querySubmittableControls(element) {
   }
 }
 
-function appendElementValues(formData, element) {
+function appendElementValues(formData, element, submitter = null) {
   if (!element) return;
 
   if (isFormElement(element)) {
@@ -317,7 +414,9 @@ function appendElementValues(formData, element) {
       return;
     }
     try {
-      for (const [key, value] of new FormDataConstructor(element)) {
+      // Delegate successful control ordering and submit-button semantics to the browser.
+      const entries = submitter ? new FormDataConstructor(element, submitter) : new FormDataConstructor(element);
+      for (const [key, value] of entries) {
         appendFormDataValue(formData, key, value);
       }
     } catch (error) {
@@ -335,27 +434,53 @@ function appendElementValues(formData, element) {
   }
 }
 
-const collectSelectorResults = selectors => (
-  selectors.map(selector => querySelectorAllResult(selector))
-);
+/** Captures form, source, extra, and submitter values at the time an action is triggered. */
+export function snapshotRequestData(element, event = null) {
+  const formData = createFormData();
+  const submitter = getObjectField(event, 'submitter', null);
+  appendElementValues(formData, element, submitter);
+  if (hasElementAttribute(element, 'source')) {
+    for (const sourceElement of resolveSourceElements(
+      getElementAttribute(element, 'source'),
+      getObjectField(element, '_htmlexScopeRoot', undefined)
+    )) {
+      appendElementValues(formData, sourceElement);
+    }
+  }
+  if (hasElementAttribute(element, 'extras')) {
+    appendExtras(formData, getElementAttribute(element, 'extras'));
+  }
+  return formData;
+}
+
+const collectSelectorResults = (selectors, root) => selectors.map(selector => {
+  const result = querySelectorAllResult(selector, root);
+  if (root) {
+    result.matches = result.matches.filter(element => (
+      !getObjectField(element, '_htmlexScopeRoot', null) ||
+      getObjectField(element, '_htmlexScopeRoot', null) === root
+    ));
+  }
+  return result;
+});
 
 const flattenSelectorMatches = results => results.flatMap(({ matches }) => matches);
 
-function resolveSourceElements(sourceAttribute) {
+function resolveSourceElements(sourceAttribute, root = undefined) {
   const sourceExpression = safeString(sourceAttribute).trim();
   if (!sourceExpression) return [];
 
   const selectors = sourceExpression.includes(',')
     ? sourceExpression.split(',').map(selector => selector.trim()).filter(Boolean)
     : [sourceExpression];
-  const results = collectSelectorResults(selectors);
+  const results = collectSelectorResults(selectors, root);
   const matchedElements = flattenSelectorMatches(results);
 
   if (matchedElements.length || sourceExpression.includes(',') || results.every(result => result.valid)) {
     return matchedElements;
   }
 
-  const fallbackResults = collectSelectorResults(sourceExpression.split(/\s+/).filter(Boolean));
+  const fallbackResults = collectSelectorResults(sourceExpression.split(/\s+/).filter(Boolean), root);
   return fallbackResults.every(result => result.valid)
     ? flattenSelectorMatches(fallbackResults)
     : [];
@@ -371,6 +496,53 @@ function appendExtras(formData, extrasAttribute) {
       appendFormDataValue(formData, key, value);
     }
   }
+}
+
+function isRequestMarkerEnabled(element) {
+  if (!hasElementAttribute(element, 'request-marker')) return false;
+  return safeString(getElementAttribute(element, 'request-marker')).trim().toLowerCase() !== 'false';
+}
+
+function isSameOriginRequest(url) {
+  const URLConstructor = getGlobalField('URL');
+  const location = getGlobalField('location');
+  const base = getObjectField(location, 'href', '');
+  if (typeof URLConstructor !== 'function' || !base) return false;
+  try {
+    return new URLConstructor(url, base).origin === new URLConstructor(base).origin;
+  } catch (error) {
+    Logger.system.warn('[HTMLeX] Failed to determine request origin; omitting request marker.', error);
+    return false;
+  }
+}
+
+function withRequestMarker(headers) {
+  const HeadersConstructor = getGlobalField('Headers');
+  if (typeof HeadersConstructor === 'function') {
+    try {
+      const mergedHeaders = new HeadersConstructor(headers);
+      mergedHeaders.set(REQUEST_MARKER_HEADER, 'true');
+      return mergedHeaders;
+    } catch (error) {
+      Logger.system.warn('[HTMLeX] Failed to merge request marker header; preserving caller headers.', error);
+    }
+  }
+
+  const mergedHeaders = {};
+  try {
+    if (headers && typeof headers[Symbol.iterator] === 'function') {
+      for (const [name, value] of headers) mergedHeaders[name] = value;
+    } else if (headers && typeof headers === 'object') {
+      Object.assign(mergedHeaders, headers);
+    }
+  } catch (error) {
+    Logger.system.warn('[HTMLeX] Failed to copy caller headers.', error);
+  }
+  for (const name of Object.keys(mergedHeaders)) {
+    if (name.toLowerCase() === REQUEST_MARKER_HEADER.toLowerCase()) delete mergedHeaders[name];
+  }
+  mergedHeaders[REQUEST_MARKER_HEADER] = 'true';
+  return mergedHeaders;
 }
 
 function serializeFormDataValue(value) {
@@ -513,10 +685,11 @@ function parseNonNegativeNumber(value, defaultValue = 0) {
 function normalizeActionOptions(extraOptions) {
   const htmlexSequentialEntry = getObjectField(extraOptions, 'htmlexSequentialEntry', null);
   const htmlexEvent = getObjectField(extraOptions, 'htmlexEvent', null);
+  const htmlexFormData = getObjectField(extraOptions, 'htmlexFormData', null);
   const fetchOptions = {};
 
   if (!extraOptions || typeof extraOptions !== 'object') {
-    return { htmlexSequentialEntry, htmlexEvent, fetchOptions };
+    return { htmlexSequentialEntry, htmlexEvent, htmlexFormData, fetchOptions };
   }
 
   let optionKeys;
@@ -528,7 +701,7 @@ function normalizeActionOptions(extraOptions) {
   }
 
   for (const optionKey of optionKeys) {
-    if (optionKey === 'htmlexSequentialEntry' || optionKey === 'htmlexEvent') continue;
+    if (optionKey === 'htmlexSequentialEntry' || optionKey === 'htmlexEvent' || optionKey === 'htmlexFormData') continue;
     if (RESERVED_FETCH_OPTION_KEYS.has(optionKey)) {
       Logger.system.warn(`[HTMLeX] Ignoring unsafe fetch option key "${optionKey}".`);
       continue;
@@ -536,7 +709,7 @@ function normalizeActionOptions(extraOptions) {
     fetchOptions[optionKey] = getObjectField(extraOptions, optionKey);
   }
 
-  return { htmlexSequentialEntry, htmlexEvent, fetchOptions };
+  return { htmlexSequentialEntry, htmlexEvent, htmlexFormData, fetchOptions };
 }
 
 function appendChunkWithLimit(chunks, currentLength, chunk, limitChars) {
@@ -603,7 +776,7 @@ function replayResponseText(element, responseText, sequentialEntry = null, after
   const swapLifecycle = createSwapLifecycle(element, afterSwapComplete, event);
   const remainingContent = processFragmentBuffer(responseText, element, sequentialEntry, swapLifecycle);
 
-  if (!element._htmlexFragmentsProcessed && safeString(remainingContent).trim() !== '' && hasElementAttribute(element, 'target')) {
+  if (safeString(remainingContent).trim() !== '' && hasElementAttribute(element, 'target')) {
     const targets = parseTargets(getElementAttribute(element, 'target'));
     for (const target of targets) {
       const resolvedElement = resolveTargetElement(target, element);
@@ -794,8 +967,7 @@ function getRetryDelayForAttempt(element, failedAttemptIndex) {
  * Processes a streaming API response.
  * Reads chunks as they arrive from an open connection, accumulating a buffer.
  * For every chunk, any complete <fragment> blocks are extracted and processed.
- * We count chunks so that if more than one chunk is received, we mark the response as streaming
- * (which will cause fragment updates to be applied immediately, bypassing sequential queuing).
+ * Keep sequential swaps in their original queue across all chunk boundaries.
  * After the stream ends, any remaining text is used as a fallback update.
  *
  * @param {Response} response - The fetch response.
@@ -803,7 +975,7 @@ function getRetryDelayForAttempt(element, failedAttemptIndex) {
  * @param {object|null} [sequentialEntry=null] - Request-specific queue for sequential updates.
  * @returns {Promise<string>} The final leftover text from the stream.
  */
-export async function processResponse(response, triggeringElement, sequentialEntry = null, afterSwapComplete = null, event = null, requestId = null) {
+export async function processResponse(response, triggeringElement, sequentialEntry = null, afterSwapComplete = null, event = null, requestId = null, signal = null, timeoutMs = 0) {
   Logger.system.debug("Starting to process response stream.");
 
   let chunkCount = 0;
@@ -825,6 +997,12 @@ export async function processResponse(response, triggeringElement, sequentialEnt
   const shouldCacheResponse = hasElementAttribute(triggeringElement, 'cache');
   const responseBufferLimit = getResponseBufferLimit(triggeringElement);
   const swapLifecycle = createSwapLifecycle(triggeringElement, afterSwapComplete, event);
+  const scopeRoot = getObjectField(triggeringElement, '_htmlexScopeRoot', null);
+  const isCurrentRequest = () => (
+    (requestId === null || triggeringElement._htmlexRequestId === requestId) &&
+    (!scopeRoot || getObjectField(triggeringElement, '_htmlexScopeRoot', null) === scopeRoot)
+  );
+  const applyGuard = () => isCurrentRequest();
   const releaseResponseTextIfFragmentOnly = () => {
     if (shouldCacheResponse || !triggeringElement._htmlexFragmentsProcessed) return;
     responseTextChunks.length = 0;
@@ -834,7 +1012,8 @@ export async function processResponse(response, triggeringElement, sequentialEnt
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readResponseChunk(reader, timeoutMs, signal);
+      if (!applyGuard()) throw createAbortError();
       if (done) {
         Logger.system.debug("Stream reading complete.");
         break;
@@ -851,7 +1030,8 @@ export async function processResponse(response, triggeringElement, sequentialEnt
         appendBufferWithLimit(fragmentBuffer, chunk, responseBufferLimit),
         triggeringElement,
         sequentialEntry,
-        swapLifecycle
+        swapLifecycle,
+        applyGuard
       );
       releaseResponseTextIfFragmentOnly();
       Logger.system.debug(`Processed chunk #${chunkCount}. Remaining buffer length:`, fragmentBuffer.length);
@@ -866,12 +1046,19 @@ export async function processResponse(response, triggeringElement, sequentialEnt
         appendBufferWithLimit(fragmentBuffer, finalChunk, responseBufferLimit),
         triggeringElement,
         sequentialEntry,
-        swapLifecycle
+        swapLifecycle,
+        applyGuard
       );
       releaseResponseTextIfFragmentOnly();
     }
 
-    if (!triggeringElement._htmlexFragmentsProcessed && safeString(fragmentBuffer).trim() !== '' && hasElementAttribute(triggeringElement, 'target')) {
+    if (/<fragment\b/i.test(fragmentBuffer)) {
+      const error = new Error('Incomplete fragment block at end of response.');
+      error.name = 'IncompleteFragmentError';
+      throw error;
+    }
+
+    if (safeString(fragmentBuffer).trim() !== '' && hasElementAttribute(triggeringElement, 'target')) {
       Logger.system.debug("No fragments processed; performing fallback update with leftover text.");
       const targets = parseTargets(getElementAttribute(triggeringElement, 'target'));
       for (const target of targets) {
@@ -899,8 +1086,10 @@ export async function processResponse(response, triggeringElement, sequentialEnt
     }
     throw error;
   } finally {
-    triggeringElement._htmlexStreamingActive = false;
-    triggeringElement._htmlexStreaming = false;
+    if (isCurrentRequest()) {
+      triggeringElement._htmlexStreamingActive = false;
+      triggeringElement._htmlexStreaming = false;
+    }
   }
 }
 
@@ -915,7 +1104,7 @@ export async function processResponse(response, triggeringElement, sequentialEnt
  */
 export async function handleAction(element, method, endpoint, extraOptions = {}) {
   Logger.system.debug("handleAction invoked for element:", element);
-  const { htmlexSequentialEntry, htmlexEvent, fetchOptions } = normalizeActionOptions(extraOptions);
+  const { htmlexSequentialEntry, htmlexEvent, htmlexFormData, fetchOptions } = normalizeActionOptions(extraOptions);
   const requestMethod = safeString(method).trim().toUpperCase();
   const requestEndpoint = safeString(endpoint).trim();
   element._htmlexOnAfterDeferred = false;
@@ -928,8 +1117,9 @@ export async function handleAction(element, method, endpoint, extraOptions = {})
     }
   };
   let afterHookRan = false;
+  let isValidationResponse = false;
   const runAfterHook = () => {
-    if (getFragmentErrorStatus(element) !== null) return;
+    if (isValidationResponse || element._htmlexRequestId !== requestId || isSignalAborted(fetchOptions.signal) || getFragmentErrorStatus(element) !== null) return;
     if (afterHookRan) return;
     afterHookRan = true;
     runHook(element, 'onafter', htmlexEvent);
@@ -947,29 +1137,23 @@ export async function handleAction(element, method, endpoint, extraOptions = {})
 
   Logger.system.info(`Handling ${requestMethod} action for endpoint: ${requestEndpoint}`);
 
-  const formData = createFormData();
-  appendElementValues(formData, element);
-
-  if (hasElementAttribute(element, 'source')) {
-    for (const sourceElement of resolveSourceElements(getElementAttribute(element, 'source'))) {
-      appendElementValues(formData, sourceElement);
-    }
-  }
-
-  // Process extras (inline parameters)
-  if (hasElementAttribute(element, 'extras')) {
-    appendExtras(formData, getElementAttribute(element, 'extras'));
-  }
+  const formData = htmlexFormData || snapshotRequestData(element, htmlexEvent);
 
   // If a loading state is desired, update the loading target immediately.
   if (hasElementAttribute(element, 'loading')) {
+    const scopeRoot = getObjectField(element, '_htmlexScopeRoot', null);
     const loadingTargets = parseTargets(getElementAttribute(element, 'loading'));
     for (const target of loadingTargets) {
       Logger.system.debug("Updating loading target:", target);
       scheduleUpdate(() => {
-        if (element._htmlexRequestId === requestId && element._htmlexRequestPending) {
-          const resolvedElement = resolveSelfTargetElement(target, element);
-          updateTarget(target, '<div class="loading">Loading...</div>', resolvedElement);
+        if (
+          element._htmlexRequestId === requestId && element._htmlexRequestPending &&
+          (!scopeRoot || getObjectField(element, '_htmlexScopeRoot', null) === scopeRoot)
+        ) {
+          const resolvedElement = resolveTargetElement(target, element);
+          updateTarget(target, '<div class="loading">Loading...</div>', resolvedElement, {
+            root: scopeRoot
+          });
         }
       }, isSequential(element));
     }
@@ -981,14 +1165,22 @@ export async function handleAction(element, method, endpoint, extraOptions = {})
   if (requestMethod === 'GET') {
     const params = encodeFormDataParams(formData);
     if (params) {
-      url += (url.includes('?') ? '&' : '?') + params;
+      const hashIndex = url.indexOf('#');
+      const requestURL = hashIndex >= 0 ? url.slice(0, hashIndex) : url;
+      const fragment = hashIndex >= 0 ? url.slice(hashIndex) : '';
+      url = `${requestURL}${requestURL.includes('?') ? '&' : '?'}${params}${fragment}`;
     }
     Logger.system.debug("GET request URL with params:", url);
   } else {
     requestOptions.body = formData;
     Logger.system.debug("Non-GET request, using FormData body.");
   }
-  const cacheKey = buildCacheKey(requestMethod, url, formData);
+  if (isRequestMarkerEnabled(element) && isSameOriginRequest(url)) {
+    requestOptions.headers = withRequestMarker(requestOptions.headers);
+  }
+  const marker = requestOptions.headers?.get?.(REQUEST_MARKER_HEADER) ?? requestOptions.headers?.[REQUEST_MARKER_HEADER];
+  const cacheKey = buildCacheKey(requestMethod, url.split('#', 1)[0], formData) +
+    (marker ? `\n${REQUEST_MARKER_HEADER}: ${marker}` : '');
   const hasCacheAttribute = hasElementAttribute(element, 'cache');
   const canUseCache = hasCacheAttribute && !formDataHasBinaryValue(formData);
 
@@ -1020,7 +1212,14 @@ export async function handleAction(element, method, endpoint, extraOptions = {})
     try {
       Logger.system.debug(`Attempt ${attempt + 1}: Fetching URL ${safeString(url)}`);
       response = await fetchWithTimeout(url, requestOptions, timeoutMs);
-      if (!response.ok) {
+      const validationResponse = response.status === 422 &&
+        await validationFragments(element, response, url, timeoutMs, fetchOptions.signal);
+      if (element._htmlexRequestId !== requestId || isSignalAborted(fetchOptions.signal)) {
+        completeCurrentRequest();
+        return;
+      }
+      isValidationResponse = validationResponse;
+      if (!response.ok && !validationResponse) {
         throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
       }
 
@@ -1028,8 +1227,9 @@ export async function handleAction(element, method, endpoint, extraOptions = {})
       runHook(element, 'onbeforeSwap', htmlexEvent);
 
       // Process the response.
-      responseText = await processResponse(response, element, htmlexSequentialEntry, runAfterHook, htmlexEvent, requestId);
+      responseText = await processResponse(validationResponse || response, element, htmlexSequentialEntry, runAfterHook, htmlexEvent, requestId, fetchOptions.signal, timeoutMs);
       completeCurrentRequest();
+      if (validationResponse || element._htmlexRequestId !== requestId || isSignalAborted(fetchOptions.signal)) return;
       Logger.system.debug("Fetch and processing succeeded on attempt", attempt + 1);
       break;
     } catch (error) {
@@ -1039,12 +1239,16 @@ export async function handleAction(element, method, endpoint, extraOptions = {})
         completeCurrentRequest();
         return;
       }
-      if (attempt === retryCount) {
+      const statusMatch = /^HTTP (\d{3})\b/u.exec(errorMessage);
+      const status = statusMatch ? Number(statusMatch[1]) : null;
+      const retryableStatus = status === null || [408, 425, 429, 500, 502, 503, 504].includes(status);
+      const replaySafeMethod = ['GET', 'HEAD', 'OPTIONS'].includes(requestMethod) || hasIdempotencyKey(requestOptions);
+      if (attempt === retryCount || element._htmlexFragmentsProcessed || !retryableStatus || !replaySafeMethod) {
         completeCurrentRequest();
         if (hasElementAttribute(element, 'onerror')) {
           const errorTargets = parseTargets(getElementAttribute(element, 'onerror'));
           for (const target of errorTargets) {
-            const resolvedElement = resolveSelfTargetElement(target, element);
+            const resolvedElement = resolveTargetElement(target, element);
             Logger.system.debug("Updating error target after failure:", target);
             scheduleTargetUpdate(
               element,

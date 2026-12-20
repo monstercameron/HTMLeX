@@ -7,10 +7,12 @@
  */
 
 import { Logger } from './logger.js';
+import { getHTMLeXAttribute, getHTMLeXAttributeAliases, hasHTMLeXAttribute } from './attributes.js';
 import { registerSignalListener, emitSignal } from './signals.js';
-import { handleAction } from './actions.js';
+import { handleAction, snapshotRequestData } from './actions.js';
 import { debounce, throttle } from './rateLimit.js';
 import {
+  activeScopedRoots,
   dispatchHTMLeXDOMUpdated,
   hasHTMLeXMarkup,
   parseTargets,
@@ -21,10 +23,13 @@ import {
 import { handleWebSocket } from './websocket.js';
 
 const METHOD_ATTRIBUTES = ['get', 'post', 'put', 'delete', 'patch'];
+const SWAP_ATTRIBUTES = ['target', 'onerror', 'onbefore', 'onbeforeswap', 'onafterswap', 'onafter'];
 const REGISTRATION_ATTRIBUTES = [
   ...METHOD_ATTRIBUTES,
   'auto', 'poll', 'socket', 'subscribe', 'publish',
-  'trigger', 'debounce', 'throttle', 'timer', 'sequential', 'repeat'
+  'trigger', 'debounce', 'throttle', 'timer', 'sequential', 'repeat',
+  ...SWAP_ATTRIBUTES,
+  ...SWAP_ATTRIBUTES.flatMap(getHTMLeXAttributeAliases)
 ];
 const REGISTRATION_SELECTORS = [
   '[get]', '[post]', '[put]', '[delete]', '[patch]',
@@ -337,6 +342,9 @@ function getElementTagName(element) {
 }
 
 function hasElementAttribute(element, attributeName) {
+  if (['target', 'onerror', 'onbefore', 'onbeforeswap', 'onafterswap', 'onafter'].includes(attributeName)) {
+    return hasHTMLeXAttribute(element, attributeName);
+  }
   try {
     return Boolean(element?.hasAttribute?.(attributeName));
   } catch (error) {
@@ -346,6 +354,9 @@ function hasElementAttribute(element, attributeName) {
 }
 
 function getElementAttribute(element, attributeName) {
+  if (['target', 'onerror', 'onbefore', 'onbeforeswap', 'onafterswap', 'onafter'].includes(attributeName)) {
+    return getHTMLeXAttribute(element, attributeName);
+  }
   try {
     return element?.getAttribute?.(attributeName) ?? null;
   } catch (error) {
@@ -383,7 +394,8 @@ function getEventField(event, fieldName) {
 
 function callEventMethod(event, methodName) {
   try {
-    getEventField(event, methodName)?.();
+    // Native Event methods require the original event as their receiver.
+    getEventField(event, methodName)?.call(event);
   } catch (error) {
     Logger.system.warn(`[HTMLeX] Failed to call event method "${methodName}".`, error);
   }
@@ -578,7 +590,11 @@ function dequeueQueuedItem(element, queueKey, cursorKey) {
 }
 
 function resetElementQueue(element, queueKey, cursorKey) {
-  clearArray(getObjectField(element, queueKey, null), queueKey);
+  const queue = getObjectField(element, queueKey, null);
+  if (queueKey === '_htmlexSequentialQueue' && Array.isArray(queue)) {
+    for (const entry of queue) setObjectField(entry, 'htmlexFormData', null);
+  }
+  clearArray(queue, queueKey);
   setObjectField(element, cursorKey, 0);
 }
 
@@ -663,7 +679,7 @@ async function processSequentialQueue(element) {
       if (getTargetSelector(update.target).toLowerCase() === "this") {
         resolvedElement = element;
       } else {
-        resolvedElement = querySelectorSafe(getTargetSelector(update.target));
+        resolvedElement = querySelectorSafe(getTargetSelector(update.target), getObjectField(element, '_htmlexScopeRoot'));
       }
     }
     if (!resolvedElement) {
@@ -692,13 +708,14 @@ async function processSequentialQueue(element) {
         const sequentialEntry = dequeueQueuedItem(element, '_htmlexSequentialQueue', '_htmlexSequentialQueueCursor');
         if (!sequentialEntry) continue;
 
-        const { method, endpoint, updates = [], registrationToken, abortController, htmlexEvent } = sequentialEntry;
+        const { method, endpoint, updates = [], registrationToken, abortController, htmlexEvent, htmlexFormData } = sequentialEntry;
         if (
           abortController?.signal.aborted ||
           !isElementConnected(element) ||
           (registrationToken && element._htmlexRegistrationToken !== registrationToken)
         ) {
           Logger.system.debug("[HTMLeX] processSequentialQueue: Skipping stale sequential call for endpoint:", endpoint);
+          setObjectField(sequentialEntry, 'htmlexFormData', null);
           clearArray(updates, 'stale sequential updates');
           continue;
         }
@@ -713,12 +730,14 @@ async function processSequentialQueue(element) {
             {
               ...(abortController?.signal ? { signal: abortController.signal } : {}),
               htmlexSequentialEntry: sequentialEntry,
-              htmlexEvent
+              htmlexEvent,
+              htmlexFormData
             }
           );
           Logger.system.debug("[HTMLeX] processSequentialQueue: API call resolved for endpoint:", endpoint);
         } finally {
           deleteSetItem(element._htmlexSequentialAbortControllers, abortController, 'sequential abort controller');
+          setObjectField(sequentialEntry, 'htmlexFormData', null);
         }
         if (
           abortController?.signal.aborted ||
@@ -783,7 +802,7 @@ export function flushSequentialUpdates(element) {
       if (!resolvedElement && getTargetSelector(update.target).toLowerCase() === "this") {
         resolvedElement = element;
       } else if (!resolvedElement) {
-        resolvedElement = querySelectorSafe(getTargetSelector(update.target));
+        resolvedElement = querySelectorSafe(getTargetSelector(update.target), getObjectField(element, '_htmlexScopeRoot'));
       }
       if (!resolvedElement) {
         Logger.system.debug("[HTMLeX] flushSequentialUpdates: Target element not found for selector", getTargetSelector(update.target));
@@ -825,6 +844,7 @@ function cleanupElementRegistration(element, options = {}) {
     }
   }
   registrationRecords.delete(element);
+  deleteObjectField(element, '_htmlexScopeRoot');
   registeredElements.delete(element);
   if (element._htmlexRegistrationToken === record.token) {
     deleteObjectField(element, '_htmlexRegistrationToken');
@@ -876,6 +896,14 @@ function snapshotEvent(event) {
     target: getEventField(event, 'target'),
     currentTarget: getEventField(event, 'currentTarget'),
     defaultPrevented: getEventField(event, 'defaultPrevented'),
+    submitter: getEventField(event, 'submitter'),
+    button: getEventField(event, 'button'),
+    detail: getEventField(event, 'detail'),
+    ctrlKey: getEventField(event, 'ctrlKey'),
+    metaKey: getEventField(event, 'metaKey'),
+    shiftKey: getEventField(event, 'shiftKey'),
+    altKey: getEventField(event, 'altKey'),
+    key: getEventField(event, 'key'),
     preventDefault: () => callEventMethod(event, 'preventDefault'),
     stopPropagation: () => callEventMethod(event, 'stopPropagation'),
     stopImmediatePropagation: () => callEventMethod(event, 'stopImmediatePropagation')
@@ -893,6 +921,25 @@ function isSequentialEnabled(element) {
 
 function getDefaultTriggerEvent(element) {
   return getElementTagName(element) === 'form' ? 'submit' : 'click';
+}
+
+function isBrowserOwnedLinkActivation(element, event, htmlexEvent) {
+  if (getElementTagName(element) !== 'a' || getEventField(event, 'type') !== 'click') return false;
+  if (htmlexEvent.defaultPrevented) return true;
+  let nativeTarget = '';
+  try {
+    nativeTarget = safeString(element?.getAttribute?.('target')).trim().toLowerCase();
+  } catch (error) {
+    Logger.system.warn('[HTMLeX] Failed to inspect link browsing target.', error);
+  }
+  const target = nativeTarget;
+  if (hasElementAttribute(element, 'download') || (target && target !== '_self')) return true;
+  if (
+    htmlexEvent.button !== undefined && htmlexEvent.button !== null && htmlexEvent.button !== 0 ||
+    htmlexEvent.ctrlKey || htmlexEvent.metaKey || htmlexEvent.shiftKey || htmlexEvent.altKey
+  ) return true;
+  callEventMethod(event, 'preventDefault');
+  return false;
 }
 
 function parseNonNegativeInteger(value, defaultValue = 0) {
@@ -915,7 +962,7 @@ function resolveTimerTargetElements(target, fallbackElement) {
     return [fallbackElement];
   }
 
-  return querySelectorAllSafe(getTargetSelector(target));
+  return querySelectorAllSafe(getTargetSelector(target), getObjectField(fallbackElement, '_htmlexScopeRoot'));
 }
 
 function cleanupSocket(element) {
@@ -1132,7 +1179,7 @@ export function registerElement(element) {
   Logger.system.debug(`[HTMLeX] triggerEvent for element: ${triggerEvent}`);
   const actionSelector = '[get], [post], [put], [delete], [patch], [publish]';
 
-  const wrappedHandler = async (event) => {
+  const wrappedHandler = async (event, submitted) => {
     const eventType = getEventField(event, 'type');
     const eventTarget = getEventField(event, 'target');
     Logger.system.debug(`[HTMLeX] Event triggered: type="${eventType}", currentTarget=`, getEventField(event, 'currentTarget'), "target=", eventTarget);
@@ -1161,10 +1208,10 @@ export function registerElement(element) {
     }
 
     Logger.system.debug(`[HTMLeX] Event accepted: triggerEvent: ${triggerEvent} on element:`, element);
-    const htmlexEvent = snapshotEvent(event);
+    const htmlexEvent = submitted?.event ?? snapshotEvent(event);
 
     if (methodAttribute) {
-      if (triggerEvent === 'submit') callEventMethod(event, 'preventDefault');
+      const htmlexFormData = submitted?.data ?? snapshotRequestData(element, htmlexEvent);
       if (isSequentialEnabled(element)) {
         const sequentialDelay = parseNonNegativeInteger(getElementAttribute(element, 'sequential'), 0);
         element._htmlexSequentialMode = true;
@@ -1182,7 +1229,8 @@ export function registerElement(element) {
           updates: [],
           registrationToken,
           abortController,
-          htmlexEvent
+          htmlexEvent,
+          htmlexFormData
         };
         appendArrayItem(element._htmlexSequentialQueue, sequentialEntry, 'sequential API call');
         Logger.system.debug("[HTMLeX] Enqueued sequential API call. Queue length now:", getArrayLength(element._htmlexSequentialQueue));
@@ -1205,7 +1253,7 @@ export function registerElement(element) {
           Logger.system.debug("[HTMLeX] Executing non-sequential API call for endpoint:", getElementAttribute(element, methodAttribute));
           (async () => {
             try {
-              const actionOptions = { htmlexEvent };
+              const actionOptions = { htmlexEvent, htmlexFormData };
               if (element._htmlexAbortController?.signal) {
                 actionOptions.signal = element._htmlexAbortController.signal;
               }
@@ -1252,10 +1300,15 @@ export function registerElement(element) {
     }
 
     const eventListener = (event) => {
-      if (triggerEvent === 'submit' && typeof getEventField(event, 'preventDefault') === 'function') {
-        callEventMethod(event, 'preventDefault');
-      }
-      return handler(event);
+      // Navigation and successful controls are decided during dispatch, even
+      // when a debounce or throttle defers the actual request.
+      const snapshot = snapshotEvent(event);
+      if (methodAttribute && isBrowserOwnedLinkActivation(element, event, snapshot)) return;
+      if (triggerEvent === 'submit') callEventMethod(event, 'preventDefault');
+      const data = methodAttribute && triggerEvent === 'submit'
+        ? snapshotRequestData(element, snapshot)
+        : undefined;
+      return handler(event, { event: snapshot, data });
     };
     if (addElementEventListener(element, triggerEvent, eventListener)) {
       appendArrayItem(cleanupFns, () => removeElementEventListener(element, triggerEvent, eventListener), 'event listener cleanup');
@@ -1477,12 +1530,128 @@ export function registerElement(element) {
   });
 }
 
+const scopedInitializations = new WeakMap();
+const scopedElementOwners = new WeakMap();
+
+function rootContains(root, node) {
+  if (root === node) return true;
+  try {
+    return Boolean(root?.contains?.(node));
+  } catch {
+    return false;
+  }
+}
+
+function initScopedHTMLeX(root, runtimeDocument) {
+  const existing = scopedInitializations.get(root);
+  if (existing) return existing.dispose;
+  const ownedElements = new Set();
+  let observer = null;
+  let listenerTarget = root;
+  let disposed = false;
+
+  const registerTree = (node) => {
+    if (disposed || (node !== root && !isElementNode(node)) || !rootContains(root, node)) return;
+    for (const otherRoot of activeScopedRoots) {
+      if (otherRoot !== root && node !== root && rootContains(root, otherRoot) && rootContains(otherRoot, node)) return;
+    }
+    const own = (element) => {
+      const previousRoot = scopedElementOwners.get(element);
+      const previousRecord = previousRoot && scopedInitializations.get(previousRoot);
+      previousRecord?.ownedElements.delete(element);
+      scopedElementOwners.set(element, root);
+      setObjectField(element, '_htmlexScopeRoot', root);
+      ownedElements.add(element);
+    };
+    try {
+      if (isElementNode(node) && safeMatches(node, REGISTRATION_SELECTOR_STRING)) {
+        registerElement(node);
+        own(node);
+      }
+      for (const element of safeQuerySelectorAll(node, REGISTRATION_SELECTOR_STRING)) {
+        let nested = false;
+        for (const otherRoot of activeScopedRoots) {
+          if (otherRoot !== root && rootContains(root, otherRoot) && rootContains(otherRoot, element)) { nested = true; break; }
+        }
+        if (!nested) {
+          registerElement(element);
+          own(element);
+        }
+      }
+    } catch (error) {
+      Logger.system.warn('[HTMLeX] Failed to register a scoped DOM subtree.', error);
+    }
+  };
+
+  const domUpdatedHandler = (event) => {
+    const updatedRoot = getDOMUpdateRoot(event, root);
+    if (rootContains(root, updatedRoot)) registerTree(updatedRoot);
+  };
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    disconnectObserver(observer, 'scoped HTMLeX observer');
+    if (listenerTarget === runtimeDocument) removeDocumentEventListener(runtimeDocument, 'htmlex:dom-updated', domUpdatedHandler);
+    else removeElementEventListener(root, 'htmlex:dom-updated', domUpdatedHandler);
+    for (const element of ownedElements) cleanupElementRegistration(element);
+    ownedElements.clear();
+    activeScopedRoots.delete(root);
+    scopedInitializations.delete(root);
+  };
+
+  activeScopedRoots.add(root);
+  scopedInitializations.set(root, { dispose, ownedElements });
+  registerTree(root);
+  if (addDocumentEventListener(runtimeDocument, 'htmlex:dom-updated', domUpdatedHandler)) {
+    listenerTarget = runtimeDocument;
+  } else {
+    addElementEventListener(root, 'htmlex:dom-updated', domUpdatedHandler);
+  }
+  try {
+    observer = new globalThis.MutationObserver((mutations) => {
+      if (disposed) return;
+      for (const mutation of mutations || []) {
+        if (mutation.type === 'attributes') {
+          const element = mutation.target;
+          if (isElementNode(element) && registrationRecords.has(element) && !safeMatches(element, REGISTRATION_SELECTOR_STRING)) {
+            cleanupElementRegistration(element);
+            ownedElements.delete(element);
+          } else {
+            registerTree(element);
+          }
+          continue;
+        }
+        if (mutation.type !== 'childList') continue;
+        for (const node of mutation.removedNodes || []) {
+          if (!rootContains(root, node)) {
+            for (const element of [...ownedElements]) {
+              if (element === node || rootContains(node, element)) {
+                cleanupElementRegistration(element);
+                ownedElements.delete(element);
+                scopedElementOwners.delete(element);
+              }
+            }
+          }
+        }
+        for (const node of mutation.addedNodes || []) registerTree(node);
+      }
+    });
+    observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: REGISTRATION_ATTRIBUTES });
+  } catch (error) {
+    Logger.system.warn('[HTMLeX] Failed to start scoped mutation observer.', error);
+    dispose();
+    return () => {};
+  }
+  return dispose;
+}
+
 /**
- * Scans the DOM for HTMLeX-enabled elements and registers them.
- * Also sets up a MutationObserver to auto-register new elements as they are inserted,
- * ensuring progressive rendering (PR) elements get initialized.
+ * Scans and watches the document or an explicit DOM root for HTMLeX elements.
+ * Passing a root returns an idempotent disposer that releases registrations owned by that root.
+ * @param {Document | Element | DocumentFragment} [root] - Optional ownership boundary.
+ * @returns {(() => void) | undefined} A disposer for explicit roots.
  */
-export function initHTMLeX() {
+export function initHTMLeX(root = undefined) {
   Logger.system.info("[HTMLeX INFO] Initializing HTMLeX...");
   const runtimeWindow = getRuntimeWindow();
   const runtimeDocument = getRuntimeDocument();
@@ -1495,6 +1664,13 @@ export function initHTMLeX() {
   ) {
     Logger.system.warn("[HTMLeX Warning] Browser DOM APIs are unavailable; skipping initialization.");
     return;
+  }
+
+  if (root) {
+    if (root !== runtimeDocument && !isElementNode(root) && getObjectField(root, 'nodeType') !== 11) {
+      throw new TypeError('HTMLeX scoped initialization root must be a Document, Element, or DocumentFragment.');
+    }
+    return initScopedHTMLeX(root, runtimeDocument);
   }
 
   const existingObserver = getWindowField(runtimeWindow, '__htmlexObserver');

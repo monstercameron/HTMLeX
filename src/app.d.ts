@@ -1,5 +1,13 @@
 export interface CreateAppOptions {
   getSocketServer?: (() => unknown) | null;
+  compression?: CompressionOptions;
+}
+
+export interface CompressionOptions {
+  /** Enables gzip and Brotli for sufficiently large, complete responses. Defaults to false. */
+  enabled?: boolean;
+  /** Minimum uncompressed response size in bytes. Defaults to 1024. */
+  thresholdBytes?: number;
 }
 
 export interface CreateHttpsServerOptions {

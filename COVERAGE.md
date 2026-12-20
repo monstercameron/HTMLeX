@@ -1,5 +1,12 @@
 # HTMLeX Implementation Coverage Analysis
 
+## 1.3 integration scenarios
+
+- Request tests exercise submitter values, queued form snapshots, navigation, URL fragments and opt-in request markers.
+- Stream tests exercise chunk ordering, superseded requests, incomplete responses, fallback HTML and opt-in validation handling.
+- Scoped runtime tests exercise nested ownership, cleanup and data attribute precedence.
+- HTTP tests exercise encoding negotiation, representation headers, static assets and progressive responses.
+
 ## Fully Implemented And Tested Features
 
 ### Core Functionality
