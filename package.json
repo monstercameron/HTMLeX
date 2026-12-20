@@ -70,7 +70,7 @@
     "quality": "npm run check:text && npm run check:lockfile && npm run check:release-version && npm run check:deps && npm run check:licenses && npm run check:syntax && npm run check:modern && npm run check:safety && npm run check:package && npm run check:pack && npm run check:publint && npm run check:types && npm run lint && npm run check:audit && npm run test:unit:coverage && npm run test:e2e",
     "test": "npm run test:unit && npm run test:e2e",
     "test:unit": "node --test --test-concurrency=1 tests/unit/*.test.js",
-    "test:unit:coverage": "c8 --check-coverage --per-file --lines 76 --branches 59 --functions 80 --include src/**/*.js --exclude src/server.js --reporter=text node --test --test-concurrency=1 tests/unit/*.test.js",
+    "test:unit:coverage": "c8 --check-coverage --per-file --lines 76 --branches 59 --functions 80 --include \"src/**/*.js\" --exclude src/server.js --reporter=text node --test --test-concurrency=1 tests/unit/*.test.js",
     "test:e2e": "playwright test"
   },
   "repository": {
