@@ -20,7 +20,8 @@ concurrency:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    # Keep the release browser environment aligned with quality.yml.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
